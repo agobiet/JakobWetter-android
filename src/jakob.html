@@ -515,13 +515,23 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
     const t = Date.now(), o = lp(t), m = +o.minute;
     return hm(t + ((m < 35 ? 35 - m : 95 - m) * 60e3));
   }
+  const STALE_NAMES = { now: "Messwerte", forecast: "Prognose", nowcast: "Nowcast", recent: "INCA-Verlauf", ensemble: "Regenwahrscheinlichkeit",
+    snow: "Schneehöhe", snowlimit: "Schneefallgrenze", ecmwf: "10-Tage-Prognose", lwd: "LWD-Station", avalanche: "Lawinenbericht" };
   function renderStatus(P) {
     if (locPending(P)) return setStatus("warn", "Neuer Standort gespeichert – Wetterdaten folgen mit der nächsten manuellen Aktualisierung.");
     const up = Date.parse(P.updated);
     if (!isNum(up)) return setStatus("", "Noch keine Aktualisierung.");
     const age = (Date.now() - up) / 60000;
-    const cls = age <= 75 ? "ok" : age <= 240 ? "warn" : "bad";
+    let cls = age <= 75 ? "ok" : age <= 240 ? "warn" : "bad";
     let txt = `Aktualisiert ${hm(up)} · ${ago(up)}`;
+    // Modelllauf der Prognose und Abschnitte, die beim letzten Aktualisieren nicht neu geladen werden konnten (seit 12.12.2026)
+    const run = Date.parse(P.forecast?.run);
+    if (isNum(run)) txt += ` · Modelllauf ${hm(run)} Uhr`;
+    const st = [...new Set(P.stale || [])].filter((k) => STALE_NAMES[k]);
+    if (st.length) {
+      txt += " · nicht neu geladen: " + st.map((k) => { const g = Date.parse(P.got?.[k]); return STALE_NAMES[k] + (isNum(g) ? ` (Stand ${hm(g)} Uhr)` : ""); }).join(", ");
+      if (cls === "ok") cls = "warn";
+    }
     setStatus(cls, txt);
   }
 

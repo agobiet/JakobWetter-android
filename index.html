@@ -545,13 +545,23 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
     const t = Date.now(), o = lp(t), m = +o.minute;
     return hm(t + ((m < 35 ? 35 - m : 95 - m) * 60e3));
   }
+  const STALE_NAMES = { now: "Messwerte", forecast: "Prognose", nowcast: "Nowcast", recent: "INCA-Verlauf", ensemble: "Regenwahrscheinlichkeit",
+    snow: "Schneehöhe", snowlimit: "Schneefallgrenze", ecmwf: "10-Tage-Prognose", lwd: "LWD-Station", avalanche: "Lawinenbericht" };
   function renderStatus(P) {
     if (locPending(P)) return setStatus("warn", "Neuer Standort gespeichert – Wetterdaten werden geholt …");
     const up = Date.parse(P.updated);
     if (!isNum(up)) return setStatus("", "Noch keine Aktualisierung.");
     const age = (Date.now() - up) / 60000;
-    const cls = age <= 75 ? "ok" : age <= 240 ? "warn" : "bad";
+    let cls = age <= 75 ? "ok" : age <= 240 ? "warn" : "bad";
     let txt = `Aktualisiert ${hm(up)} · ${ago(up)}`;
+    // Modelllauf der Prognose und Abschnitte, die beim letzten Aktualisieren nicht neu geladen werden konnten (seit 12.12.2026)
+    const run = Date.parse(P.forecast?.run);
+    if (isNum(run)) txt += ` · Modelllauf ${hm(run)} Uhr`;
+    const st = [...new Set(P.stale || [])].filter((k) => STALE_NAMES[k]);
+    if (st.length) {
+      txt += " · nicht neu geladen: " + st.map((k) => { const g = Date.parse(P.got?.[k]); return STALE_NAMES[k] + (isNum(g) ? ` (Stand ${hm(g)} Uhr)` : ""); }).join(", ");
+      if (cls === "ok") cls = "warn";
+    }
     setStatus(cls, txt);
   }
 
@@ -1376,7 +1386,7 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
   // Gesamtliste aller Stationen der Lawinenwarndienste (LINEA-Format, SI-Einheiten); die Kärntner Liste
   // (hydrographie.info) erlaubt keinen Abruf aus fremden Seiten, die Gesamtliste schon (Test vom 14.10.2026).
   const LWD_URL = "https://static.avalanche.report/eaws_weather_stations/linea.geojson";
-  const LWD_EVERY_MIN = 60, LWD_MAX_AGE_H = 3;
+  const LWD_MAX_AGE_H = 3;
   // zusätzlich angezeigte LWD-Stationen je Ort (Wunsch von Andreas, 14.10.2026)
   // Flachlandorte ohne LWD-Station (Wunsch von Andreas, 15.10.2026)
   const NO_LWD = new Set(["st-peter", "griesplatz"]);
@@ -1384,7 +1394,9 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
   // fest gewählte LWD-Station statt der nächsten (Wunsch von Andreas, 1.11.2026); meldet sie nichts, gilt wieder die nächste
   const LWD_FIX = { schladming: /galsterberg/i };
   const STORE = "jakob.live.v1", STORE_LWD = "jakob.live.lwd.v1", STORE_LOC = "jakob.live.standort";
-  const REFRESH_MIN = 10;
+  // Aktualität (12.12.2026, Wunsch von Andreas): beim Öffnen immer neu laden (außer der letzte Abruf ist unter 1 Minute alt),
+  // solange die Seite offen und sichtbar ist alle 10 Minuten
+  const REFRESH_MIN = 10, REOPEN_MIN = 1;
 
   const pad2 = (n) => String(n).padStart(2, "0");
   const isoH = (d) => `${d.getUTCFullYear()}-${pad2(d.getUTCMonth() + 1)}-${pad2(d.getUTCDate())}T${pad2(d.getUTCHours())}:00`;
@@ -1417,14 +1429,22 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
   const waiting = [];
   function slot() { return new Promise((res) => { if (running < 6) { running++; res(); } else waiting.push(res); }); }
   function release() { const n = waiting.shift(); if (n) n(); else running--; }
-  async function get(url, ms = 25000) {
+  async function get(url, ms = 30000) {
     await slot();
     const ctl = new AbortController(), to = setTimeout(() => ctl.abort(), ms);
     try {
       const r = await fetch(url, { cache: "no-store", signal: ctl.signal });
-      if (!r.ok) throw new Error("HTTP " + r.status);
+      if (!r.ok) { const e = new Error("HTTP " + r.status); e.status = r.status; throw e; }
       return await r.text();
     } finally { clearTimeout(to); release(); }
+  }
+  // zweiter Versuch bei Zeitüberschreitung, Netz- oder Serverfehler (nicht bei 4xx: die Anfrage selbst passt nicht)
+  async function getRetry(url, ms) {
+    try { return await get(url, ms); } catch (e) {
+      if (e && e.status >= 400 && e.status < 500) throw e;
+      await new Promise((r) => setTimeout(r, 1500));
+      return await get(url, ms);
+    }
   }
   async function attempt(fn) { try { return await fn(); } catch (e) { return null; } }
 
@@ -1462,9 +1482,9 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
   function buildRecent(rows) {
     const r = byTime(rows); if (r.length < 3) return null;
     const c = cols(r), times = r.map((x) => x.time);
-    if (!c.T2M || !steady(times, 60)) return null;
-    return { source: "inca", dataset: "inca-v1-1h-1km", grid: { lat: r2(num(r[0].lat), 4), lon: r2(num(r[0].lon), 4) },
-      time: times, TL: r.map((x) => num(x[c.T2M])), RR: c.RR ? r.map((x) => num(x[c.RR])) : null };
+    if (!c["2t"] || !steady(times, 60)) return null;
+    return { source: "inca", dataset: "inca-v2-1h-1km", grid: { lat: r2(num(r[0].lat), 4), lon: r2(num(r[0].lon), 4) },
+      time: times, TL: r.map((x) => num(x[c["2t"]])), RR: c.tp ? r.map((x) => num(x[c.tp])) : null };
   }
   function buildForecast(rows) {
     const r = byTime(rows); if (r.length < 2) return null;
@@ -1524,12 +1544,13 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
   }
   async function avaLoad(land) {
     const d = avaDay();
-    const text = await attempt(() => get(`https://static.avalanche.report/eaws_bulletins/${d}/${d}-${land}.json`));
-    if (!text) return [];
-    return (await attempt(async () => JSON.parse(text).bulletins || [])) || [];
+    const text = await attempt(() => getRetry(`https://static.avalanche.report/eaws_bulletins/${d}/${d}-${land}.json`));
+    if (!text) return null;
+    return await attempt(async () => JSON.parse(text).bulletins || []);
   }
   function avaFor(pid, bulletins) {
     const a = AVA[pid]; if (!a) return null;
+    if ((Array.isArray(a[0]) ? a : [a]).some((r) => !bulletins[r[2]])) return null;   // Abruf fehlgeschlagen
     return (Array.isArray(a[0]) ? a : [a]).map((r) => avaOne(r, bulletins));
   }
   function avaOne(a, bulletins) {
@@ -1599,15 +1620,14 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
     }
     return best ? lwdDoc(p, best) : null;
   }
-  async function lwdStations(force) {
-    const c = load(STORE_LWD);
-    if (!force && c && Date.now() - c.at < LWD_EVERY_MIN * 60000 && Array.isArray(c.s)) return c.s;
-    const text = await attempt(() => get(LWD_URL, 45000));
-    if (!text) return c && Array.isArray(c.s) ? c.s : null;
+  async function lwdStations() {
+    const c = load(STORE_LWD), keep = c && Array.isArray(c.s) ? { s: c.s, fresh: false } : null;
+    const text = await attempt(() => getRetry(LWD_URL, 45000));
+    if (!text) return keep;
     const s = await attempt(async () => parseLwd(text));
-    if (!s) return c && Array.isArray(c.s) ? c.s : null;
+    if (!s) return keep;
     store(STORE_LWD, { at: Date.now(), s });
-    return s;
+    return { s, fresh: true };
   }
 
   // ---------- Ablauf ----------
@@ -1617,7 +1637,7 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
   function sortPoints() { points.sort((a, b) => (a.order ?? 99) - (b.order ?? 99) || String(a.name).localeCompare(String(b.name), "de")); }
   function mergePoint(doc) {
     const i = points.findIndex((p) => p.id === doc.id);
-    if (i >= 0) points[i] = Object.assign({}, points[i], doc); else points.push(doc);
+    if (i >= 0) points[i] = doc; else points.push(doc);
     sortPoints();
   }
   // Längerfristige Prognose (10 Tage) für den Verlauf: ECMWF IFS über Open-Meteo (CC BY 4.0, ohne Schlüssel nur nicht-kommerziell)
@@ -1639,76 +1659,98 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
     }
     return null;
   }
-  async function loadPlace(p, cur, lwd, ava) {
-    const f1 = new Date(); f1.setUTCMinutes(0, 0, 0);
-    const ll = `${p.lat},${p.lon}`, h = (x) => new Date(f1.getTime() + x * 3600e3);
-    const d0 = new Date(f1); d0.setUTCHours(0);
-    const [fc, nc, inc, ens, sg, sl, ec] = await Promise.all([
-      attempt(() => get(`${API}/timeseries/forecast/nwp-v2-1h-1km?parameters=2t,tp,sf,10fg,tcc,sund,10u,10v&lat_lon=${ll}&start=${isoH(f1)}&output_format=csv`)),
-      attempt(() => get(`${API}/timeseries/forecast/nowcast-v1-15min-1km?parameters=t2m,rr&lat_lon=${ll}&output_format=csv`)),
-      attempt(() => get(`${API}/timeseries/historical/inca-v1-1h-1km?parameters=T2M,RR&lat_lon=${ll}&start=${isoH(h(-6))}&end=${isoH(h(1))}&output_format=csv`)),
-      attempt(() => get(`${API}/timeseries/forecast/ensemble-v2-1h-1km?parameters=tp_p10,tp_p50,tp_p90&lat_lon=${ll}&start=${isoH(f1)}&output_format=csv`)),
-      attempt(() => get(`${API}/timeseries/historical/snowgrid_cl-v2-1d-1km?parameters=snow_depth&lat_lon=${ll}&start=${isoD(new Date(d0.getTime() - 5 * 864e5))}&end=${isoD(d0)}&output_format=csv`)),
-      attempt(() => get(`${API}/timeseries/forecast/nwp-v2-1h-1km?parameters=snowlmt&lat_lon=${ll}&start=${isoH(f1)}&output_format=csv`)),
-      loadEcmwf(p),
-    ]);
+  // Mehrere Orte in einer Abfrage (lat_lon mehrfach, seit 12.12.2026): die Antwort enthält je Gitterpunkt eigene Zeilen
+  // mit den Spalten lat/lon; jeder Ort bekommt den nächstgelegenen Gitterpunkt. Lehnt der Server die gebündelte Abfrage ab
+  // (z. B. Standort außerhalb des Modellgebiets), wird je Ort einzeln gefragt.
+  function splitByPoint(rows, list) {
+    const g = new Map();
+    for (const r of rows) { const k = r.lat + "," + r.lon; if (!g.has(k)) g.set(k, []); g.get(k).push(r); }
+    const groups = [...g.entries()].map(([k, rs]) => { const [la, lo] = k.split(",").map(Number); return { la, lo, rs }; });
+    const out = {};
+    for (const p of list) {
+      let best = null, bd = Infinity;
+      for (const x of groups) { const d = kmBetween(p.lat, p.lon, x.la, x.lo); if (d < bd) { bd = d; best = x; } }
+      if (best && bd < 5) out[p.id] = best.rs;
+    }
+    return out;
+  }
+  async function multi(path, list) {
+    const one = async (ps) => splitByPoint(parseCsv(await getRetry(`${API}${path}&${ps.map((p) => `lat_lon=${p.lat},${p.lon}`).join("&")}&output_format=csv`)), ps);
+    try { return await one(list); } catch (e) {
+      if (!(e && e.status >= 400 && e.status < 500) || list.length < 2) return {};
+      const parts = await Promise.all(list.map((p) => one([p]).catch(() => ({}))));
+      return Object.assign({}, ...parts);
+    }
+  }
+  function baseDoc(p) {
     const old = points.find((x) => x.id === p.id);
     const moved = old && (   // Standort oder ein Ort mit neuer Koordinate (z. B. Schladming -> Planai, 12.12.2026): alte Abschnitte verwerfen
       Math.abs(old.lat - p.lat) > 1e-4 || Math.abs(old.lon - p.lon) > 1e-4);
     const doc = moved ? {} : Object.assign({}, old || {});
-    Object.assign(doc, { id: p.id, name: p.name, lat: p.lat, lon: p.lon, order: p.order });
+    Object.assign(doc, { id: p.id, name: p.name, lat: p.lat, lon: p.lon, order: p.order, stale: [] });
     if (p.elev) doc.elev = p.elev; else delete doc.elev;
-    let ok = 0;
-    const put = (k, v, count) => { if (v) { doc[k] = v; if (count) ok++; } };
-    if (cur) put("now", buildNow(p, cur, candidates(p)), true);
-    put("forecast", fc && buildForecast(parseCsv(fc)), true);
-    put("nowcast", nc && buildNowcast(parseCsv(nc)), true);
-    put("recent", inc && buildRecent(parseCsv(inc)), true);
-    put("ensemble", ens && buildEnsemble(parseCsv(ens)), true);
-    put("snow", sg && buildSnow(parseCsv(sg)), false);
-    put("snowlimit", sl && buildSnowlimit(parseCsv(sl)), false);
-    put("ecmwf", ec, false);
-    if (NO_LWD.has(p.id)) { delete doc.lwd; delete doc.lwdExtra; }
-    else if (lwd) {
-      const l = (LWD_FIX[p.id] && lwdNearest(p, lwd, (s) => LWD_FIX[p.id].test(s[1]))) || lwdNearest(p, lwd);
-      if (l) doc.lwd = l; else delete doc.lwd;
-      const ex = (LWD_EXTRA[p.id] || []).map((e) => {
-        const d = lwdNearest(p, lwd, (s) => e.re.test(s[1]));
-        return d && d.station.name !== (doc.lwd && doc.lwd.station.name) ? Object.assign(d, { label: e.label }) : null;
-      }).filter(Boolean);
-      if (ex.length) doc.lwdExtra = ex; else delete doc.lwdExtra;
-    }
-    const A = ava && avaFor(p.id, ava);
-    if (A) doc.avalanche = A;
-    if (ok) doc.updated = new Date().toISOString().slice(0, 19) + "Z";
     mergePoint(doc);
-    return ok;
+    return doc;
   }
+  // Abschnitt eintragen; kam diesmal nichts, bleibt der alte Stand stehen und wird als „nicht neu geladen“ gemerkt (seit 12.12.2026)
+  function setPart(doc, k, v, count) {
+    if (v) {
+      doc[k] = v;
+      doc.got = Object.assign({}, doc.got, { [k]: new Date().toISOString().slice(0, 19) + "Z" });
+      if (count) doc._ok = (doc._ok || 0) + 1;
+    } else if (doc[k] !== undefined && !doc.stale.includes(k)) doc.stale.push(k);
+  }
+  function lwdPart(p, doc, L) {
+    if (NO_LWD.has(p.id)) { delete doc.lwd; delete doc.lwdExtra; return; }
+    if (!L) { if (doc.lwd) doc.stale.push("lwd"); return; }
+    const lwd = L.s;
+    const l = (LWD_FIX[p.id] && lwdNearest(p, lwd, (s) => LWD_FIX[p.id].test(s[1]))) || lwdNearest(p, lwd);
+    if (l) doc.lwd = l; else delete doc.lwd;
+    const ex = (LWD_EXTRA[p.id] || []).map((e) => {
+      const d = lwdNearest(p, lwd, (s) => e.re.test(s[1]));
+      return d && d.station.name !== (doc.lwd && doc.lwd.station.name) ? Object.assign(d, { label: e.label }) : null;
+    }).filter(Boolean);
+    if (ex.length) doc.lwdExtra = ex; else delete doc.lwdExtra;
+    if (!L.fresh && doc.lwd) doc.stale.push("lwd");
+  }
+  let again = false, lastStart = 0;
   async function refreshAll(force) {
-    if (busy) return;
-    busy = true; lastError = "";
+    if (busy) { again = true; return; }
+    busy = true; again = false; lastError = ""; lastStart = Date.now();
     $("#refreshBtn").disabled = true;
     setStatus("", "Wird aktualisiert …");
     try {
       const list = placesNow();
       // Ort "Aktueller Standort" entfernen, wenn er nicht mehr gespeichert ist
       points = points.filter((p) => p.id !== LOC_ID || list.some((x) => x.id === LOC_ID));
+      const docs = Object.fromEntries(list.map((p) => [p.id, baseDoc(p)]));
+      const each = (fn) => (res) => { for (const p of list) { try { fn(p, docs[p.id], res); } catch (e) { console.error(e); } } show(); };
+      const f1 = new Date(); f1.setUTCMinutes(0, 0, 0);
+      const h = (x) => new Date(f1.getTime() + x * 3600e3), d0 = new Date(f1); d0.setUTCHours(0);
       const ids = [...new Set(list.flatMap((p) => candidates(p).map((s) => s.id)))].join(",");
-      const curP = attempt(() => get(`${API}/station/current/tawes-v1-10min?parameters=TL,TP,RF,DD,FF,FFX,RR,SO,GLOW,PRED,SCHNEE&station_ids=${ids}&output_format=csv`)).then((t) => (t ? parseCsv(t) : null));
-      const lwdP = lwdStations(force);
       const lands = [...new Set(list.flatMap((p) => { const a = AVA[p.id]; return !a ? [] : Array.isArray(a[0]) ? a.map((x) => x[2]) : [a[2]]; }))];
-      const avaP = Promise.all(lands.map(async (l) => [l, await avaLoad(l)])).then((x) => Object.fromEntries(x));
-      const [cur, lwd, ava] = await Promise.all([curP, lwdP, avaP]);
-      if (!cur) lastError = "Messwerte nicht erreichbar";
-      // gewählter Ort zuerst, dann die übrigen
-      const sel = (current() && current().id) || list[0].id;
-      const ordered = list.slice().sort((a, b) => (a.id === sel ? -1 : b.id === sel ? 1 : 0));
+      let gotNow = false;
+      await Promise.all([
+        attempt(() => getRetry(`${API}/station/current/tawes-v1-10min?parameters=TL,TP,RF,DD,FF,FFX,RR,SO,GLOW,PRED,SCHNEE&station_ids=${ids}&output_format=csv`))
+          .then((t) => (t ? parseCsv(t) : null)).then(each((p, d, cur) => { if (cur) gotNow = true; setPart(d, "now", cur && buildNow(p, cur, candidates(p)), true); })),
+        lwdStations().then(each(lwdPart)),
+        Promise.all(lands.map(async (l) => [l, await avaLoad(l)])).then((x) => Object.fromEntries(x)).then(each((p, d, ava) => { if (AVA[p.id]) setPart(d, "avalanche", avaFor(p.id, ava), false); })),
+        multi(`/timeseries/forecast/nwp-v2-1h-1km?parameters=2t,tp,sf,10fg,tcc,sund,10u,10v,snowlmt&start=${isoH(f1)}`, list)
+          .then(each((p, d, m) => { setPart(d, "forecast", m[p.id] && buildForecast(m[p.id]), true); setPart(d, "snowlimit", m[p.id] && buildSnowlimit(m[p.id]), false); })),
+        multi(`/timeseries/forecast/nowcast-v1-15min-1km?parameters=t2m,rr`, list).then(each((p, d, m) => setPart(d, "nowcast", m[p.id] && buildNowcast(m[p.id]), true))),
+        multi(`/timeseries/historical/inca-v2-1h-1km?parameters=2t,tp&start=${isoH(h(-6))}&end=${isoH(h(1))}`, list).then(each((p, d, m) => setPart(d, "recent", m[p.id] && buildRecent(m[p.id]), true))),
+        multi(`/timeseries/forecast/ensemble-v2-1h-1km?parameters=tp_p10,tp_p50,tp_p90&start=${isoH(f1)}`, list).then(each((p, d, m) => setPart(d, "ensemble", m[p.id] && buildEnsemble(m[p.id]), true))),
+        multi(`/timeseries/historical/snowgrid_cl-v2-1d-1km?parameters=snow_depth&start=${isoD(new Date(d0.getTime() - 5 * 864e5))}&end=${isoD(d0)}`, list)
+          .then(each((p, d, m) => setPart(d, "snow", m[p.id] && buildSnow(m[p.id]), false))),
+        ...list.map((p) => loadEcmwf(p).then((ec) => { setPart(docs[p.id], "ecmwf", ec, false); show(); })),
+      ]);
       let total = 0;
-      const first = await loadPlace(ordered[0], cur, lwd, ava);
-      total += first;
-      show(); saveAll();
-      await Promise.all(ordered.slice(1).map(async (p) => { total += await loadPlace(p, cur, lwd, ava); show(); }));
+      for (const d of Object.values(docs)) {
+        if (d._ok) { d.updated = new Date().toISOString().slice(0, 19) + "Z"; total += d._ok; }
+        delete d._ok;
+      }
       saveAll();
+      if (!gotNow) lastError = "Messwerte nicht erreichbar";
       if (!total) lastError = "Keine Daten von GeoSphere erhalten (Internet?)";
     } catch (e) {
       lastError = (e && e.message) || "Fehler";
@@ -1717,12 +1759,15 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
       $("#refreshBtn").disabled = false;
       render();
       if (lastError) setStatus("bad", "Aktualisieren unvollständig: " + lastError + (current() ? " · zeige letzten Stand" : ""));
+      if (again) refreshAll(false);
     }
   }
-  function maybeRefresh() {
-    const c = load(STORE);
-    const age = c && c.fetched ? (Date.now() - Date.parse(c.fetched)) / 60000 : Infinity;
-    if (age >= REFRESH_MIN || placesNow().some((p) => !points.some((x) => x.id === p.id))) refreshAll(false);
+  function ageMin() {
+    const c = load(STORE), t = Math.max(lastStart, c && c.fetched ? Date.parse(c.fetched) || 0 : 0);
+    return t ? (Date.now() - t) / 60000 : Infinity;
+  }
+  function maybeRefresh(min) {
+    if (ageMin() >= min || placesNow().some((p) => !points.some((x) => x.id === p.id))) refreshAll(false);
   }
 
   // Start: letzten Stand sofort zeigen, dann bei Bedarf neu laden
@@ -1730,8 +1775,10 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
   { const c = load(STORE); points = c && Array.isArray(c.points) ? c.points.filter((p) => p.id !== LOC_ID || load(STORE_LOC)) : []; sortPoints(); }
   render();
   $("#refreshBtn").addEventListener("click", () => refreshAll(true));
-  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") maybeRefresh(); });
-  maybeRefresh();
+  document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") maybeRefresh(REOPEN_MIN); });
+  window.addEventListener("online", () => maybeRefresh(REOPEN_MIN));
+  setInterval(() => { if (document.visibilityState === "visible") maybeRefresh(REFRESH_MIN); }, 60000);
+  maybeRefresh(REOPEN_MIN);
   window.jakobRefresh = () => refreshAll(false);
 })();
 </script>
