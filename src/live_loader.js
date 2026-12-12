@@ -291,7 +291,8 @@
       loadEcmwf(p),
     ]);
     const old = points.find((x) => x.id === p.id);
-    const moved = old && p.id === LOC_ID && (Math.abs(old.lat - p.lat) > 1e-4 || Math.abs(old.lon - p.lon) > 1e-4);
+    const moved = old && (   // Standort oder ein Ort mit neuer Koordinate (z. B. Schladming -> Planai, 12.12.2026): alte Abschnitte verwerfen
+      Math.abs(old.lat - p.lat) > 1e-4 || Math.abs(old.lon - p.lon) > 1e-4);
     const doc = moved ? {} : Object.assign({}, old || {});
     Object.assign(doc, { id: p.id, name: p.name, lat: p.lat, lon: p.lon, order: p.order });
     if (p.elev) doc.elev = p.elev; else delete doc.elev;

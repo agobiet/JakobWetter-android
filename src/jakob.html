@@ -446,12 +446,13 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
   }
 
   // ---------- Seehöhen ----------
-  // P.elev = {site, claef|inca|snowgrid: {lat, lon, point, cell}, source}; Gelände aus EU-DEM 25 m,
-  // nicht die (unveröffentlichte) Modellhöhe selbst
+  // P.elev = {site, claef|inca|snowgrid: {lat, lon, point, cell?, model?}, source, model_source}
+  // C-LAEF und INCA (model: true): echte Modellhöhe aus den Orografie-Dateien von GeoSphere (seit 12.12.2026, Wunsch von Andreas);
+  // Ort und SNOWGRID: Gelände aus EU-DEM 25 m (für SNOWGRID gibt es keine Orografie-Datei)
   const NHM = new Intl.NumberFormat("de-AT", { maximumFractionDigits: 0, useGrouping: false });
   const hM = (v) => NHM.format(v) + "\u00a0m";
   const elevOf = (P, k) => { const e = P.elev?.[k]; return e && isNum(e.point) ? e : null; };
-  const elevTxt = (P, k) => { const e = elevOf(P, k); return e ? `, Gelände am Gitterpunkt ${hM(e.point)}` + (isNum(e.cell) && Math.abs(e.cell - e.point) >= 5 ? ` (Mittel der 1-km-Zelle ca. ${hM(Math.round(e.cell / 10) * 10)})` : "") : ""; };
+  const elevTxt = (P, k) => { const e = elevOf(P, k); return e ? (e.model ? `, Modell-Seehöhe ${hM(e.point)}` : `, Gelände am Gitterpunkt ${hM(e.point)}`) + (isNum(e.cell) && Math.abs(e.cell - e.point) >= 5 ? ` (Mittel der 1-km-Zelle ca. ${hM(Math.round(e.cell / 10) * 10)})` : "") : ""; };
 
   // ---------- Kopf ----------
   // ---------- Powder-Alarm: Neuschnee der nächsten 3 Tage (72 h) ----------
@@ -998,7 +999,8 @@ button:focus-visible, a:focus-visible, .hourstrip:focus-visible { outline: 2px s
         return ` Die Station mit Temperaturmessung (${esc(st.name)}) liegt ${N1.format(kmT)} km entfernt` + (isNum(st.alt) ? ` auf ${hM(st.alt)}` : "")
           + (isNum(dAlt) && Math.abs(dAlt) >= 50 ? `, ${hM(Math.abs(Math.round(dAlt)))} ${dAlt > 0 ? "höher" : "tiefer"} als der Ort` : "") + "; am Ort selbst können die Werte abweichen.";
       })()
-      + (P.elev?.source ? ` <strong>Seehöhen:</strong> Ort und Gelände an den Gitterpunkten aus dem Geländemodell ${esc(P.elev.source)}. GeoSphere veröffentlicht die Geländehöhe, mit der die Modelle selbst rechnen, nicht; bei einem 1-km-Raster liegt sie vermutlich nahe am Mittel der Zelle.` : "");
+      + (P.elev?.model_source ? ` <strong>Seehöhen:</strong> C-LAEF und INCA mit der Seehöhe, mit der das Modell rechnet (${esc(P.elev.model_source)}). Ort und SNOWGRID-Gitterpunkt aus dem Geländemodell ${esc(P.elev.source)}.`
+        : P.elev?.source ? ` <strong>Seehöhen:</strong> Ort und Gelände an den Gitterpunkten aus dem Geländemodell ${esc(P.elev.source)}.` : "");
   }
 
   // ---------- Schnee ----------
